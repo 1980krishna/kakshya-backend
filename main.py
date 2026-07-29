@@ -1,6 +1,11 @@
 from fastapi import FastAPI
 from fastapi.responses import PlainTextResponse, JSONResponse
+from pydantic import BaseModel
+from sqlalchemy import create_engine, Column, Integer, String
+from sqlalchemy.orm import sessionmaker, declarative_base
 import httpx
+import bcrypt
+import os
 
 # This is the entire application, on purpose — the goal right now isn't to
 # do anything useful yet, it's to prove the whole chain works end to end:
@@ -8,6 +13,46 @@ import httpx
 # browser. Everything else gets built on top of this once this part works.
 
 app = FastAPI()
+
+# ---------------------------------------------------------------------------
+# Database setup. DATABASE_URL comes from an environment variable, never
+# hardcoded — on Render, this will be set to the real Postgres database's
+# connection string (a private setting, never in this file, never
+# committed to GitHub). If that variable isn't set at all (e.g. testing
+# locally), this falls back to a local SQLite file instead, so the exact
+# same code can be tested without needing a real Postgres server running.
+# ---------------------------------------------------------------------------
+DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///./local_test.db")
+# Render's Postgres URLs start with "postgres://", but SQLAlchemy needs
+# "postgresql://" — this rewrites it automatically so the same DATABASE_URL
+# Render gives you works without manual editing.
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+engine = create_engine(DATABASE_URL)
+SessionLocal = sessionmaker(bind=engine)
+Base = declarative_base()
+
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    username = Column(String, unique=True, nullable=False)
+    hashed_password = Column(String, nullable=False)
+
+
+Base.metadata.create_all(bind=engine)  # creates the users table if it doesn't already exist — safe to run every time the app starts
+
+
+class RegisterRequest(BaseModel):
+    username: str
+    password: str
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
 
 # Same real NOAA endpoints and User-Agent header already proven working in
 # the existing Node.js version (solar-wind.js) — not re-guessed, mirrored
@@ -39,6 +84,51 @@ def read_root():
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+
+@app.post("/api/register")
+def register(req: RegisterRequest):
+    """
+    Creates a real user account. The password itself is never stored —
+    only a one-way bcrypt hash of it, so even someone with direct database
+    access can't recover the actual password.
+    """
+    db = SessionLocal()
+    try:
+        existing = db.query(User).filter(User.username == req.username).first()
+        if existing:
+            return JSONResponse(status_code=400, content={"error": "That username is already taken."})
+
+        hashed = bcrypt.hashpw(req.password.encode("utf-8"), bcrypt.gensalt())
+        new_user = User(username=req.username, hashed_password=hashed.decode("utf-8"))
+        db.add(new_user)
+        db.commit()
+        return {"status": "ok", "message": f"Account created for {req.username}"}
+    finally:
+        db.close()
+
+
+@app.post("/api/login")
+def login(req: LoginRequest):
+    """
+    Checks real credentials against the database. This step deliberately
+    stops at "are these credentials correct" — real session tokens (so you
+    stay logged in) come in the next step, kept separate so each piece can
+    be tested on its own before adding the next.
+    """
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.username == req.username).first()
+        if not user:
+            return JSONResponse(status_code=401, content={"error": "Incorrect username or password."})
+
+        correct = bcrypt.checkpw(req.password.encode("utf-8"), user.hashed_password.encode("utf-8"))
+        if not correct:
+            return JSONResponse(status_code=401, content={"error": "Incorrect username or password."})
+
+        return {"status": "ok", "message": f"Welcome, {req.username} — credentials verified."}
+    finally:
+        db.close()
 
 
 @app.get("/api/space-weather")
